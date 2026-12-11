@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Voice recordings and generated audio (keep out of this public repo)
+references/
+output/
