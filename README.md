@@ -48,10 +48,16 @@ Upload your recordings, choose the start offset and clip duration, and prepare
 the reference WAVs. Preview the prepared clips before reusing them in the
 speech-generation controls. Enter text in the multiline editor, choose a
 language, device, and seed, and enable the long-text controls when needed.
-The generated WAV can be played in the app and downloaded.
-Download files you want to keep before closing the app; its work directory is
-temporary. Long-text chunking is enabled by default in the interface and can
-be switched off in Generation settings.
+The generated WAV can be played in the app and downloaded. Long-text chunking
+is enabled by default and can be switched off in Generation settings.
+
+To reuse a voice later, save the uploaded or prepared references under a name.
+Choose the saved-voice source to select and preview a profile, or choose the
+uploaded-reference source to use the current files. Refresh the voice list if
+another app or CLI session changed it. Delete a profile when it is no longer
+needed. Saved profiles persist across app restarts; other uploaded recordings
+and generated outputs use temporary storage. Download outputs you want to keep
+before closing the app.
 
 Launching the interface does not load or download XTTS. The first generation
 loads the model and may download its weights. Review the model terms below;
@@ -80,6 +86,52 @@ directory. Outputs are not overwritten. Conversion does not remove noise,
 detect speech, identify speakers, or repair clipping: listen to each result
 and select a better segment if needed.
 
+### Save a reusable voice profile
+
+Save prepared reference WAVs in a named profile, then generate new speech
+without supplying those file paths again:
+
+```bash
+python voice.py voices add narrator --refs references/ref_01.wav references/ref_02.wav
+python voice.py voices list
+python voice.py voices show narrator
+python voice.py synthesize --voice narrator --text "Welcome back." --output output/welcome.wav
+```
+
+Profiles contain copies of the reference recordings and a versioned JSON
+manifest. The original files can be moved or removed after saving. Each
+reference must be a complete mono, 16-bit PCM WAV of at least three seconds;
+the `prepare` command above produces this format. Missing or corrupted profile
+files are rejected before loading the speech model.
+
+Names use 1–64 lowercase ASCII letters, digits, hyphens, or underscores and
+start with a letter or digit. Saving never silently replaces an existing
+profile. To replace a profile, remove it and then add the new references:
+
+```bash
+python voice.py voices remove narrator
+```
+
+Generation takes a temporary snapshot of a saved profile's references. Once
+that snapshot is ready, deleting or replacing the library profile affects
+future jobs while the current generation keeps its original references.
+
+The default library is `.voice_cloning/voices` inside your home directory
+(`~/.voice_cloning/voices`). The CLI and interface share that location. To
+choose another library, pass `--voices-dir` before the `voices` action, or on
+the `synthesize` or interface command:
+
+```bash
+python voice.py voices --voices-dir ./my-voices list
+python voice.py synthesize --voices-dir ./my-voices --voice narrator --text "Hello again." --output output/hello-again.wav
+python app.py --voices-dir ./my-voices
+```
+
+Use the same library path when saving and loading a profile. If you place a
+library inside a repository, add its directory to `.gitignore` to keep the
+recordings out of commits. Profiles store references for reuse; they do not
+train a model or cache voice-conditioning embeddings.
+
 ## 4. Generate speech
 
 ```bash
@@ -91,6 +143,10 @@ Or generate a short phrase directly:
 ```bash
 python voice.py synthesize --refs references/ref_01.wav --text "Hello, this is my generated voice." --output output/hello.wav
 ```
+
+Use either `--refs` or `--voice NAME` for synthesis; the two options are
+mutually exclusive. Saved voices support the same language, device, seed,
+and long-narration settings as uploaded references.
 
 The first synthesis downloads model weights and may prompt for acceptance of
 the model terms. Review those terms yourself; the script does not accept them
@@ -157,14 +213,17 @@ python -m unittest discover -s tests -v
 ```
 
 The tests use generated WAV fixtures and a fake speech backend; they do not
-require model downloads or the inference dependencies. They check text
-chunking, WAV assembly, and synthesis workflow behavior. They do not evaluate
-actual XTTS inference or voice quality.
+require model downloads or the inference dependencies. They check profile
+storage and selection, text chunking, WAV assembly, and synthesis workflow
+behavior. They do not evaluate actual XTTS inference or voice quality.
 
 The interface was also checked with Gradio 6.32.0 in a desktop and mobile
 browser layout: uploads, FFmpeg preparation, reference reuse, WAV downloads,
 settings, and validation messages. Those checks used a generated test tone,
 not speaker recordings or real model inference.
+Profile browser checks also covered saving, reuse after an app restart,
+previews, generation with a fake speech backend, source switching, corrupt
+profiles, and deletion with retry after a missing confirmation.
 
 ## Optional fine-tuning
 

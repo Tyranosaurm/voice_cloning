@@ -1,6 +1,7 @@
 """UI handlers use the existing backend without requiring a browser or model."""
 
 import tempfile
+import wave
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -99,6 +100,103 @@ class AppHandlerTests(unittest.TestCase):
                         app.prepare_recordings(["sample.wav"], start, seconds, self.work_dir)
             backend.assert_not_called()
         self.assertEqual(list(self.work_dir.iterdir()), [])
+
+
+    def reference(self):
+        path = self.work_dir / "uploaded.wav"
+        with wave.open(str(path), "wb") as audio:
+            audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            audio.writeframes(b"\x01\x00" * 72000)
+        return path
+
+    def test_saved_profile_survives_upload_and_app_work_directory_removal(self):
+        reference = self.reference()
+        expected = reference.read_bytes()
+        library_dir = self.work_dir / "library"
+        saved = app.save_voice_profile("narrator", [str(reference)], library_dir)
+        reference.unlink()
+        with tempfile.TemporaryDirectory() as first_session:
+            profile, previews = app.load_voice_preview("narrator", first_session, library_dir)
+            self.assertEqual(profile["name"], "narrator")
+            self.assertEqual(Path(previews[0]).read_bytes(), expected)
+            self.assertNotEqual(previews, saved["references"])
+        with tempfile.TemporaryDirectory() as second_session:
+            profile, previews = app.load_voice_preview("narrator", second_session, library_dir)
+            self.assertEqual(Path(previews[0]).read_bytes(), expected)
+        self.assertTrue(Path(saved["references"][0]).is_file())
+
+    def test_saved_voice_generation_uses_name_instead_of_uploaded_references(self):
+        reference = self.reference()
+        library_dir = self.work_dir / "library"
+        app.save_voice_profile("narrator", [str(reference)], library_dir)
+        with patch.object(app.voice, "synthesize") as backend:
+            app.generate_speech(
+                None, "Hello.", "en", "cpu", 42, False, None, None,
+                self.work_dir, voice_name="narrator", voices_dir=library_dir,
+            )
+        args = backend.call_args.args[0]
+        self.assertIsNone(args.refs)
+        self.assertEqual(args.voice, "narrator")
+        self.assertEqual(args.voices_dir, library_dir)
+        with patch.object(app.voice, "synthesize") as backend:
+            with self.assertRaisesRegex(ValueError, "either uploaded references or a saved voice"):
+                app.generate_speech(
+                    [str(reference)], "Hello.", "en", "cpu", 42, False, None, None,
+                    self.work_dir, voice_name="narrator", voices_dir=library_dir,
+                )
+            backend.assert_not_called()
+
+    def test_damaged_saved_voice_fails_before_generation_or_preview(self):
+        reference = self.reference()
+        library_dir = self.work_dir / "library"
+        saved = app.save_voice_profile("narrator", [str(reference)], library_dir)
+        Path(saved["references"][0]).write_bytes(b"damaged")
+        before = set(self.work_dir.iterdir())
+        with patch.object(app.voice, "synthesize") as backend:
+            with self.assertRaises(ValueError):
+                app.generate_speech(
+                    None, "Hello.", "en", "cpu", 42, False, None, None,
+                    self.work_dir, voice_name="narrator", voices_dir=library_dir,
+                )
+            backend.assert_not_called()
+        with self.assertRaises(ValueError):
+            app.load_voice_preview("narrator", self.work_dir, library_dir)
+        self.assertEqual(set(self.work_dir.iterdir()), before)
+
+    def test_preview_snapshot_is_stable_after_profile_deletion(self):
+        reference = self.reference()
+        library_dir = self.work_dir / "library"
+        app.save_voice_profile("narrator", [str(reference)], library_dir)
+        _, previews = app.load_voice_preview("narrator", self.work_dir, library_dir)
+        expected = reference.read_bytes()
+        app.delete_voice_profile("narrator", True, library_dir)
+        self.assertEqual(Path(previews[0]).read_bytes(), expected)
+        self.assertFalse((library_dir / "narrator").exists())
+
+    def test_preview_snapshot_failure_cleans_temporary_directory(self):
+        before = set(self.work_dir.iterdir())
+        with patch.object(app.VoiceLibrary, "snapshot", side_effect=ValueError("unavailable")):
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                app.load_voice_preview("narrator", self.work_dir, self.work_dir / "library")
+        self.assertEqual(set(self.work_dir.iterdir()), before)
+
+    def test_deletion_requires_the_current_selection_and_confirmation(self):
+        reference = self.reference()
+        library_dir = self.work_dir / "library"
+        app.save_voice_profile("narrator", [str(reference)], library_dir)
+        with self.assertRaisesRegex(ValueError, "Choose a saved voice"):
+            app.delete_voice_profile(None, True, library_dir)
+        with self.assertRaisesRegex(ValueError, "Confirm deletion"):
+            app.delete_voice_profile("narrator", False, library_dir)
+        self.assertEqual(app.VoiceLibrary(library_dir).list_names(), ["narrator"])
+        app.delete_voice_profile("narrator", True, library_dir)
+        self.assertEqual(app.VoiceLibrary(library_dir).list_names(), [])
+        self.assertTrue(reference.is_file())
+
+    def test_saving_requires_reference_uploads(self):
+        with self.assertRaisesRegex(ValueError, "upload reference WAVs"):
+            app.save_voice_profile("narrator", [], self.work_dir / "library")
+        self.assertFalse((self.work_dir / "library").exists())
 
 
 if __name__ == "__main__":

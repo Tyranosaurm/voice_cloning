@@ -10,6 +10,8 @@ import tempfile
 import wave
 from pathlib import Path
 
+from voice_library import VoiceLibrary, validate_reference
+
 MODEL = "tts_models/multilingual/multi-dataset/xtts_v2"
 
 
@@ -126,20 +128,31 @@ def synthesize(args, progress=None):
         raise ValueError("--pause-ms must be a nonnegative integer.")
     chunks = split_text(text, chunk_chars) if chunk_chars is not None else [text]
     pause_ms = 200 if pause_ms is None else pause_ms
-    references = [Path(p).resolve() for p in args.refs]
-    for path in references:
-        if not path.is_file():
-            raise ValueError(f"Missing reference: {path}")
-        with wave.open(str(path), "rb") as wav:
-            if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
-                raise ValueError(f"Run prepare first: {path} must be mono 16-bit PCM WAV.")
-            if wav.getnframes() / wav.getframerate() < 3:
-                raise ValueError(f"Reference too short: {path}")
     output = Path(args.output).resolve()
     if output.suffix.lower() != ".wav":
         raise ValueError("Output must have a .wav extension.")
     if output.exists():
         raise ValueError("Output exists; choose a different filename.")
+    voice_name = getattr(args, "voice", None)
+    raw_references = getattr(args, "refs", None)
+    with ExitStack() as resources:
+        if voice_name is not None:
+            if raw_references:
+                raise ValueError("Choose either --refs or --voice, not both.")
+            directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="voice-profile-"))
+            # Snapshot before model loading; later deletion/replacement cannot change this job.
+            profile = VoiceLibrary(getattr(args, "voices_dir", None)).snapshot(
+                voice_name, Path(directory) / "references",
+            )
+            references = [Path(path) for path in profile["references"]]
+        elif raw_references:
+            references = [validate_reference(path) for path in raw_references]
+        else:
+            raise ValueError("Provide --refs or a saved --voice.")
+        _generate_audio(args, text, chunks, pause_ms, references, output, progress)
+
+
+def _generate_audio(args, text, chunks, pause_ms, references, output, progress):
     import random
     try:
         import numpy as np
@@ -167,7 +180,7 @@ def synthesize(args, progress=None):
         if progress:
             progress(0, len(chunks))
         with torch.inference_mode():
-            if chunk_chars is None:
+            if getattr(args, "chunk_chars", None) is None:
                 tts.tts_to_file(text=text, speaker_wav=[str(p) for p in references],
                                 language=args.language, file_path=str(generated),
                                 split_sentences=True)
@@ -194,6 +207,21 @@ def synthesize(args, progress=None):
     print(f"Saved: {output}")
 
 
+def manage_voices(args):
+    library = VoiceLibrary(args.voices_dir)
+    if args.action == "add":
+        result = library.save(args.name, args.refs)
+    elif args.action == "list":
+        result = library.list_names()
+    elif args.action == "show":
+        result = library.load(args.name)
+    else:
+        library.delete(args.name)
+        print(f"Removed voice: {args.name}")
+        return
+    print(json.dumps(result, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -204,7 +232,10 @@ def main():
     prep.add_argument("--seconds", type=float, default=12)
     prep.set_defaults(func=prepare)
     synth = commands.add_parser("synthesize", help="Generate new speech using reference WAVs")
-    synth.add_argument("--refs", nargs="+", required=True)
+    reference_source = synth.add_mutually_exclusive_group(required=True)
+    reference_source.add_argument("--refs", nargs="+", help="Reference WAV recordings")
+    reference_source.add_argument("--voice", help="Name of a saved voice profile")
+    synth.add_argument("--voices-dir", help="Persistent voice library (default: ~/.voice_cloning/voices)")
     source = synth.add_mutually_exclusive_group(required=True)
     source.add_argument("--text")
     source.add_argument("--text-file")
@@ -217,6 +248,18 @@ def main():
     synth.add_argument("--pause-ms", type=int,
                        help="Silence between narration chunks in ms (default: 200; requires --chunk-chars)")
     synth.set_defaults(func=synthesize)
+    voices = commands.add_parser("voices", help="Save and manage persistent voice profiles")
+    voices.add_argument("--voices-dir", help="Persistent voice library (default: ~/.voice_cloning/voices)")
+    actions = voices.add_subparsers(dest="action", required=True)
+    add = actions.add_parser("add", help="Copy prepared reference WAVs into a named profile")
+    add.add_argument("name", help="Lowercase name using letters, digits, hyphens or underscores")
+    add.add_argument("--refs", nargs="+", required=True)
+    actions.add_parser("list", help="List saved voice names")
+    show = actions.add_parser("show", help="Validate and show a saved voice profile")
+    show.add_argument("name")
+    remove = actions.add_parser("remove", help="Delete a saved voice and its copied recordings")
+    remove.add_argument("name")
+    voices.set_defaults(func=manage_voices)
     args = parser.parse_args()
     try:
         args.func(args)
